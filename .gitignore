@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.venv/
+venv/
+
+# Build outputs
+build/
+dist/
+*.spec
+
+# Local tools / private data and scratch files
+q_sources/
+q_sources_work/
+desktop_running.png
+流萤桌宠_作业提交包.zip
+tools/process_q_assets.py
+
+# Editors and OS files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

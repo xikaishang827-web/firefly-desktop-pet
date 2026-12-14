@@ -1,0 +1,47 @@
+name: Windows Build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt pyinstaller
+
+      - name: Byte-compile and asset sanity check
+        shell: pwsh
+        run: |
+          python -m py_compile firefly_pet.py pet_ui.py pet_core.py
+          if (-not (Test-Path "assets\pet_idle.png")) { throw "missing pet_idle.png" }
+          if (-not (Test-Path "assets\firefly.ico")) { throw "missing firefly.ico" }
+
+      - name: Build single-file Windows exe
+        shell: pwsh
+        run: |
+          python -m PyInstaller --noconfirm --clean --onefile --windowed --name FireflyPet --icon "assets\firefly.ico" --add-data "assets;assets" --version-file "tools\version_info.txt" --distpath "dist" --workpath "build" --specpath "build" "firefly_pet.py"
+          if (-not (Test-Path "dist\FireflyPet.exe")) { throw "FireflyPet.exe was not produced" }
+          Get-Item "dist\FireflyPet.exe" | Select-Object Name, Length, LastWriteTime
+          Get-FileHash "dist\FireflyPet.exe" -Algorithm SHA256
+
+      - name: Upload Windows executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: FireflyPet-Windows-x64
+          path: dist/FireflyPet.exe
+          if-no-files-found: error
+          retention-days: 30
