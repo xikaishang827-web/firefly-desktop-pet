@@ -1,0 +1,58 @@
+name: Release Windows
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt pyinstaller
+
+      - name: Byte-compile and asset sanity check
+        shell: pwsh
+        run: |
+          python -m py_compile firefly_pet.py pet_ui.py pet_core.py
+          if (-not (Test-Path "assets\pet_idle.png")) { throw "missing pet_idle.png" }
+          if (-not (Test-Path "assets\firefly.ico")) { throw "missing firefly.ico" }
+
+      - name: Build single-file Windows exe
+        shell: pwsh
+        run: |
+          $root = (Get-Location).Path
+          $icon = Join-Path $root "assets\firefly.ico"
+          $assets = Join-Path $root "assets"
+          $version = Join-Path $root "tools\version_info.txt"
+          New-Item -ItemType Directory -Force -Path (Join-Path $root "build") | Out-Null
+          python -m PyInstaller --noconfirm --clean --onefile --windowed --name FireflyPet --icon $icon --add-data "$assets;assets" --version-file $version --distpath (Join-Path $root "dist") --workpath (Join-Path $root "build") --specpath (Join-Path $root "build") (Join-Path $root "firefly_pet.py")
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path "dist\FireflyPet.exe")) { throw "FireflyPet.exe was not produced" }
+          Get-Item "dist\FireflyPet.exe" | Select-Object Name, Length, LastWriteTime
+
+      - name: Make SHA256 checksum
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash "dist\FireflyPet.exe" -Algorithm SHA256).Hash.ToLower()
+          "$hash  FireflyPet.exe" | Set-Content -LiteralPath "dist\SHA256SUMS.txt" -Encoding ascii
+          Get-Content "dist\SHA256SUMS.txt"
+
+      - name: Create GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          gh release create $tag "dist\FireflyPet.exe" "dist\SHA256SUMS.txt" --title "流萤 · 萤火桌宠 $tag" --generate-notes --latest
