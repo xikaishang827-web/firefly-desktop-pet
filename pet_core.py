@@ -12,15 +12,23 @@ import sys
 import tempfile
 import time
 from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Iterable, Sequence
 
 APP_NAME = "流萤 · 萤火桌宠"
 APP_TITLE = "萤火桌宠"
-VERSION = "1.0.1"
+VERSION = "1.1.0"
 FOCUS_SECONDS = 25 * 60
 MAX_BOND = 100
 DEFAULT_BOND = 68
+
+# 「睡前约定」：默认每天晚上 22:30 自动进入睡眠并发出晚安提醒。
+# 如果电脑在设定时间时不在线，只要在宽限窗口内启动程序，也会补发一次。
+DEFAULT_BEDTIME_ENABLED = True
+DEFAULT_BEDTIME_HOUR = 22
+DEFAULT_BEDTIME_MINUTE = 30
+BEDTIME_GRACE_HOURS = 4
 
 # Each entry is (spoken line, expression frame).
 GREETINGS: list[tuple[str, str]] = [
@@ -90,6 +98,15 @@ SLEEP_LINES: list[tuple[str, str]] = [
     ("晚安。如果做了好梦，要讲给我听。", "sleepy"),
 ]
 
+GOODNIGHT_LINES: list[tuple[str, str]] = [
+    ("把今天的事交给星星吧。晚安，开拓者，做个好梦。", "sleepy"),
+    ("愿你今晚的梦里，有一整片萤火虫和很轻的风。晚安。", "sleepy"),
+    ("夜深了，别再熬夜啦。我会在这里守着你，晚安。", "sleepy"),
+    ("关掉屏幕，盖好被子，去睡个好觉吧。晚安，明天见。", "sleepy"),
+    ("今晚也辛苦啦。你值得一个软软的、长长的好梦。晚安。", "sleepy"),
+    ("嘘——萤火虫都困了。我们也睡觉吧，晚安，开拓者。", "sleepy"),
+]
+
 WAKE_LINES: list[tuple[str, str]] = [
     ("早安……我刚刚梦见了一片很亮的星空。", "idle"),
     ("唔，睡得有点迷糊。现在是什么时候了？", "shy"),
@@ -134,6 +151,11 @@ class PetState:
     pet_x: int | None = None
     pet_y: int | None = None
     seen_guide: bool = False
+    sleeping: bool = False
+    bedtime_enabled: bool = DEFAULT_BEDTIME_ENABLED
+    bedtime_hour: int = DEFAULT_BEDTIME_HOUR
+    bedtime_minute: int = DEFAULT_BEDTIME_MINUTE
+    bedtime_last_notified: str = ""
 
     def clamp(self) -> "PetState":
         self.bond = max(0, min(MAX_BOND, int(self.bond)))
@@ -146,6 +168,27 @@ class PetState:
             self.pet_x = int(self.pet_x)
         if self.pet_y is not None:
             self.pet_y = int(self.pet_y)
+        self.topmost = bool(self.topmost)
+        self.seen_guide = bool(self.seen_guide)
+        self.sleeping = bool(self.sleeping)
+        self.bedtime_enabled = bool(self.bedtime_enabled)
+        try:
+            self.bedtime_hour = int(self.bedtime_hour)
+        except (TypeError, ValueError):
+            self.bedtime_hour = DEFAULT_BEDTIME_HOUR
+        try:
+            self.bedtime_minute = int(self.bedtime_minute)
+        except (TypeError, ValueError):
+            self.bedtime_minute = DEFAULT_BEDTIME_MINUTE
+        self.bedtime_hour = max(0, min(23, self.bedtime_hour))
+        self.bedtime_minute = max(0, min(59, self.bedtime_minute))
+        if not isinstance(self.bedtime_last_notified, str):
+            self.bedtime_last_notified = ""
+        else:
+            try:
+                datetime.strptime(self.bedtime_last_notified, "%Y-%m-%d")
+            except ValueError:
+                self.bedtime_last_notified = ""
         return self
 
 
@@ -192,6 +235,49 @@ def remaining_seconds(focus_end: float | None, now: float | None = None) -> int:
 def format_clock(seconds: int) -> str:
     seconds = max(0, int(seconds))
     return f"{seconds // 60:02d}:{seconds % 60:02d}"
+
+
+def format_bedtime(hour: int, minute: int) -> str:
+    """Format a daily bedtime as a local HH:MM string."""
+    return f"{max(0, min(23, int(hour))):02d}:{max(0, min(59, int(minute))):02d}"
+
+
+def bedtime_occurrence_label(now: datetime, hour: int, minute: int,
+                             grace_hours: float = BEDTIME_GRACE_HOURS) -> str | None:
+    """Return the date label of the most recent bedtime still in its grace window.
+
+    The label is the calendar date on which the scheduled bedtime occurred.
+    A 22:30 bedtime can therefore be caught up during the following early
+    morning; once more than ``grace_hours`` have passed, no stale reminder is
+    fired.  The value is used as a one-per-night idempotency key in the state.
+    """
+    scheduled = now.replace(hour=int(hour), minute=int(minute), second=0, microsecond=0)
+    if scheduled > now:
+        scheduled -= timedelta(days=1)
+    if now - scheduled > timedelta(hours=grace_hours):
+        return None
+    return scheduled.strftime("%Y-%m-%d")
+
+
+def bedtime_due_label(now: datetime, enabled: bool, hour: int, minute: int,
+                      last_notified: str = "") -> str | None:
+    """Return a date label when tonight's reminder has not been sent yet."""
+    if not enabled:
+        return None
+    label = bedtime_occurrence_label(now, hour, minute)
+    if label is None or label == last_notified:
+        return None
+    return label
+
+
+def next_bedtime(now: datetime, enabled: bool, hour: int, minute: int) -> datetime | None:
+    """Return the next scheduled bedtime after ``now`` (or None if disabled)."""
+    if not enabled:
+        return None
+    scheduled = now.replace(hour=int(hour), minute=int(minute), second=0, microsecond=0)
+    if scheduled <= now:
+        scheduled += timedelta(days=1)
+    return scheduled
 
 
 def pick_line(bank: Sequence[tuple[str, str]], recent: Iterable[str] | None = None) -> tuple[str, str]:

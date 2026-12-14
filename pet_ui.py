@@ -9,6 +9,7 @@ import math
 import random
 import time
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import (
@@ -21,6 +22,7 @@ from PySide6.QtCore import (
     QRect,
     QRectF,
     QSize,
+    QTime,
     Qt,
     QTimer,
     Signal,
@@ -41,9 +43,28 @@ from PySide6.QtGui import (
     QRadialGradient,
     QGuiApplication,
 )
-from PySide6.QtWidgets import QApplication, QWidget
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QDialog,
+    QFrame,
+    QGraphicsDropShadowEffect,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QTimeEdit,
+    QVBoxLayout,
+    QWidget,
+)
 
-from pet_core import APP_NAME, bond_stage, format_clock, resource_path
+from pet_core import (
+    APP_NAME,
+    bond_stage,
+    format_bedtime,
+    format_clock,
+    next_bedtime,
+    resource_path,
+)
 
 # ---------------------------------------------------------------------------
 # Shared palette / typography
@@ -71,7 +92,7 @@ SPRITE_Y = 38
 UI_SCALE = 0.82
 DOCK_W, DOCK_H = 368, 74
 BUBBLE_W, BUBBLE_H = 300, 64
-PANEL_W, PANEL_H = 360, 500
+PANEL_W, PANEL_H = 360, 534
 DOCK_ACTUAL_W = int(round(DOCK_W * UI_SCALE))
 DOCK_ACTUAL_H = int(round(DOCK_H * UI_SCALE))
 PANEL_ACTUAL_W = int(round(PANEL_W * UI_SCALE))
@@ -637,9 +658,10 @@ class ActionPanel(QWidget):
         "pat": 205,
         "feed": 239,
         "focus": 273,
-        "sleep": 346,
-        "hide": 380,
-        "exit": 414,
+        "bedtime": 346,
+        "sleep": 380,
+        "hide": 414,
+        "exit": 448,
     }
     ROW_HEIGHT = 34
 
@@ -659,6 +681,9 @@ class ActionPanel(QWidget):
         self._focus_active = False
         self._focus_remaining = 25 * 60
         self._sleeping = False
+        self._bedtime_enabled = True
+        self._bedtime_hour = 22
+        self._bedtime_minute = 30
         self._close_hovered = False
 
         self._rows = [
@@ -666,16 +691,22 @@ class ActionPanel(QWidget):
             ("pat", "摸摸头", "pat"),
             ("feed", "喂一颗蛋糕", "feed"),
             ("focus", "启动萤火专注", "focus"),
+            ("bedtime", "睡前约定", "sleep"),
             ("sleep", "休息一下", "sleep"),
             ("hide", "隐藏到托盘", "hide"),
             ("exit", "退出桌宠", "exit"),
         ]
 
-    def set_state(self, bond: int, focus_active: bool, focus_remaining: int, sleeping: bool) -> None:
+    def set_state(self, bond: int, focus_active: bool, focus_remaining: int, sleeping: bool,
+                  bedtime_enabled: bool = True, bedtime_hour: int = 22,
+                  bedtime_minute: int = 30) -> None:
         self._bond = max(0, min(100, int(bond)))
         self._focus_active = bool(focus_active)
         self._focus_remaining = max(0, int(focus_remaining))
         self._sleeping = bool(sleeping)
+        self._bedtime_enabled = bool(bedtime_enabled)
+        self._bedtime_hour = max(0, min(23, int(bedtime_hour)))
+        self._bedtime_minute = max(0, min(59, int(bedtime_minute)))
         self.update()
 
     def _row_for_point(self, point: QPointF) -> str | None:
@@ -848,12 +879,225 @@ class ActionPanel(QWidget):
                 p.setFont(ui_font(10.5, QFont.Weight.DemiBold))
                 p.setPen(alpha(GOLD_BRIGHT, 235) if self._focus_active else rgba(131, 171, 163, 210))
                 p.drawText(QRectF(stat.right() - 74, top + 6, 88, 24), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, right_text)
+            elif key == "bedtime":
+                right_text = (format_bedtime(self._bedtime_hour, self._bedtime_minute)
+                              if self._bedtime_enabled else "未开启")
+                p.setFont(ui_font(10.5, QFont.Weight.DemiBold))
+                p.setPen(alpha(GOLD_BRIGHT, 235) if self._bedtime_enabled
+                          else rgba(131, 171, 163, 205))
+                p.drawText(QRectF(stat.right() - 74, top + 6, 88, 24),
+                           Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, right_text)
 
         # footer
         p.setFont(ui_font(9))
         p.setPen(rgba(120, 153, 146, 175))
-        p.drawText(QRectF(30, 451, PANEL_W - 60, 20), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "粉丝向同人作品 · 非官方")
+        p.drawText(QRectF(30, 485, PANEL_W - 60, 20), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "粉丝向同人作品 · 非官方")
         p.end()
+
+
+# ---------------------------------------------------------------------------
+# Bedtime ritual settings
+# ---------------------------------------------------------------------------
+class BedtimeDialog(QDialog):
+    """Small frameless dialog for the nightly bedtime reminder."""
+
+    def __init__(self, enabled: bool = True, hour: int = 22, minute: int = 30,
+                 parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("睡前约定 · 流萤")
+        self.setWindowIcon(QApplication.windowIcon())
+        self.setWindowFlags(
+            Qt.WindowType.Dialog
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setModal(True)
+        self.setFixedWidth(376)
+        self._say_goodnight = False
+        self._drag_offset: QPoint | None = None
+
+        self.setStyleSheet(
+            """
+            QFrame#bedtimeCard {
+                background-color: #0B2B2E;
+                border: 1px solid #497B6F;
+                border-radius: 20px;
+            }
+            QLabel { background: transparent; color: #DCEFE7; }
+            QLabel#eyebrow { color: #83C6B3; font-size: 10px; font-weight: 600; }
+            QLabel#title { color: #FFF8EC; font-size: 21px; font-weight: 600; }
+            QLabel#intro { color: #B7D5CA; font-size: 12px; }
+            QLabel#hint { color: #89AFA4; font-size: 11px; }
+            QLabel#timeLabel { color: #E7F5EE; font-size: 13px; }
+            QLabel#status { font-size: 11px; }
+            QCheckBox { color: #EAF7F1; font-size: 13px; spacing: 8px; }
+            QCheckBox::indicator {
+                width: 17px; height: 17px; border-radius: 5px;
+                border: 1px solid #5F9E8E; background: #071F22;
+            }
+            QCheckBox::indicator:checked { background: #9CEAD4; border-color: #9CEAD4; }
+            QTimeEdit {
+                background-color: #072125; color: #FFF1B8;
+                border: 1px solid #3F7265; border-radius: 11px;
+                padding: 4px 10px; min-height: 38px;
+                font-family: "Microsoft YaHei UI"; font-size: 22px; font-weight: 600;
+            }
+            QTimeEdit:disabled { color: #6F9288; border-color: #294A44; background-color: #0A2528; }
+            QPushButton {
+                border: none; border-radius: 10px; padding: 8px 12px;
+                font-family: "Microsoft YaHei UI"; font-size: 12px;
+            }
+            QPushButton#primary { background-color: #9CEAD4; color: #082527; font-weight: 600; }
+            QPushButton#primary:hover { background-color: #C7FFF1; }
+            QPushButton#ghost { background-color: transparent; color: #F4D37A; border: 1px solid #72693F; }
+            QPushButton#ghost:hover { background-color: rgba(244, 211, 122, 22); }
+            QPushButton#quiet { background-color: transparent; color: #9DBFB5; }
+            QPushButton#quiet:hover { color: #F2FBF6; background-color: rgba(255, 255, 255, 12); }
+            QPushButton#closeBtn {
+                background: transparent; border: none; color: #A8C6BC;
+                font-size: 18px; padding: 0; border-radius: 12px;
+            }
+            QPushButton#closeBtn:hover { background-color: rgba(255, 255, 255, 22); color: #FFFFFF; }
+            """
+        )
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(16, 16, 16, 16)
+        card = QFrame()
+        card.setObjectName("bedtimeCard")
+        shadow = QGraphicsDropShadowEffect(card)
+        shadow.setBlurRadius(28)
+        shadow.setOffset(0, 8)
+        shadow.setColor(QColor(0, 0, 0, 175))
+        card.setGraphicsEffect(shadow)
+        outer.addWidget(card)
+
+        body = QVBoxLayout(card)
+        body.setContentsMargins(24, 18, 24, 20)
+        body.setSpacing(8)
+
+        top = QHBoxLayout()
+        eyebrow = QLabel("BEDTIME RITUAL")
+        eyebrow.setObjectName("eyebrow")
+        top.addWidget(eyebrow)
+        top.addStretch(1)
+        self.close_btn = QPushButton("×")
+        self.close_btn.setObjectName("closeBtn")
+        self.close_btn.setFixedSize(26, 26)
+        self.close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.close_btn.clicked.connect(self.reject)
+        top.addWidget(self.close_btn)
+        body.addLayout(top)
+
+        title = QLabel("今晚，也要早点睡呀。")
+        title.setObjectName("title")
+        body.addWidget(title)
+        intro = QLabel("设好时间，流萤会每晚按时进入睡眠，并轻声提醒你休息。")
+        intro.setObjectName("intro")
+        intro.setWordWrap(True)
+        body.addWidget(intro)
+
+        body.addSpacing(6)
+        self.enable_check = QCheckBox("每晚自动进入睡眠并提醒我")
+        self.enable_check.setChecked(bool(enabled))
+        self.enable_check.setCursor(Qt.CursorShape.PointingHandCursor)
+        body.addWidget(self.enable_check)
+
+        time_row = QHBoxLayout()
+        time_label = QLabel("提醒时间")
+        time_label.setObjectName("timeLabel")
+        time_row.addWidget(time_label)
+        time_row.addStretch(1)
+        self.time_edit = QTimeEdit()
+        self.time_edit.setDisplayFormat("HH:mm")
+        self.time_edit.setTime(QTime(max(0, min(23, int(hour))), max(0, min(59, int(minute)))))
+        self.time_edit.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.time_edit.setFixedWidth(148)
+        self.time_edit.setFixedHeight(46)
+        self.time_edit.setToolTip("点击小时或分钟直接输入数字，也可使用右侧上下箭头调整。")
+        time_row.addWidget(self.time_edit)
+        body.addLayout(time_row)
+
+        self.status_label = QLabel()
+        self.status_label.setObjectName("status")
+        body.addWidget(self.status_label)
+
+        note = QLabel("到点后的 4 小时内，如果刚好才打开程序，也会补发一次提醒。\n每晚只提醒一次；想提前睡，可以随时点「现在说晚安」。")
+        note.setObjectName("hint")
+        note.setWordWrap(True)
+        body.addWidget(note)
+
+        body.addSpacing(4)
+        buttons = QHBoxLayout()
+        buttons.setSpacing(6)
+        self.btn_say = QPushButton("现在说晚安")
+        self.btn_say.setObjectName("ghost")
+        self.btn_say.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_cancel = QPushButton("取消")
+        self.btn_cancel.setObjectName("quiet")
+        self.btn_cancel.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_save = QPushButton("保存约定")
+        self.btn_save.setObjectName("primary")
+        self.btn_save.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_save.setDefault(True)
+        buttons.addWidget(self.btn_say)
+        buttons.addStretch(1)
+        buttons.addWidget(self.btn_cancel)
+        buttons.addWidget(self.btn_save)
+        body.addLayout(buttons)
+
+        self.enable_check.toggled.connect(self._on_enabled_toggled)
+        self.time_edit.timeChanged.connect(lambda _time: self._refresh_status())
+        self.btn_cancel.clicked.connect(self.reject)
+        self.btn_save.clicked.connect(self.accept)
+        self.btn_say.clicked.connect(self._accept_goodnight)
+
+        self._on_enabled_toggled(self.enable_check.isChecked())
+        self.adjustSize()
+
+    def _on_enabled_toggled(self, enabled: bool) -> None:
+        self.time_edit.setEnabled(bool(enabled))
+        self._refresh_status()
+
+    def _refresh_status(self) -> None:
+        enabled = self.enable_check.isChecked()
+        if not enabled:
+            self.status_label.setText("○ 已关闭 · 仍可随时对她说晚安")
+            self.status_label.setStyleSheet("color: #86A79E;")
+            return
+        hour, minute = self.time_edit.time().hour(), self.time_edit.time().minute()
+        upcoming = next_bedtime(datetime.now(), True, hour, minute)
+        when = "今晚" if upcoming and upcoming.date() == datetime.now().date() else "明晚"
+        self.status_label.setText(
+            f"● 已开启 · 下一次：{when} {format_bedtime(hour, minute)} 自动进入睡眠"
+        )
+        self.status_label.setStyleSheet("color: #F4D37A;")
+
+    def _accept_goodnight(self) -> None:
+        self._say_goodnight = True
+        self.accept()
+
+    def values(self) -> tuple[bool, int, int]:
+        now = self.time_edit.time()
+        return self.enable_check.isChecked(), now.hour(), now.minute()
+
+    def says_goodnight(self) -> bool:
+        return self._say_goodnight
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if self._drag_offset is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            self.move(event.globalPosition().toPoint() - self._drag_offset)
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        self._drag_offset = None
+        super().mouseReleaseEvent(event)
 
 
 # ---------------------------------------------------------------------------

@@ -1,4 +1,4 @@
-"""Compose the two documentation screenshots.
+"""Compose the documentation screenshots.
 
 The pet / bubble / dock / panel pixels in these images are rendered by the real
 custom-painted widgets. Only the night-lake wallpaper and the taskbar are staged
@@ -33,6 +33,7 @@ from PySide6.QtWidgets import QApplication
 import pet_core as core
 from pet_ui import (
     ActionPanel,
+    BedtimeDialog,
     BubbleWindow,
     DockWindow,
     DOCK_Y_OFFSET,
@@ -346,7 +347,7 @@ def draw_taskbar_icon(p: QPainter, kind: str, cx: float, cy: float, pet_pixmap: 
     p.restore()
 
 
-def draw_taskbar(p: QPainter, pet_pixmap: QPixmap) -> None:
+def draw_taskbar(p: QPainter, pet_pixmap: QPixmap, clock_text: str = "23:14") -> None:
     p.save()
     bar = QLinearGradient(0, TASKBAR_Y, 0, H)
     bar.setColorAt(0.0, rgba(5, 21, 24, 218))
@@ -408,7 +409,7 @@ def draw_taskbar(p: QPainter, pet_pixmap: QPixmap) -> None:
     p.drawLine(QPointF(1340, 867), QPointF(1340, 891))
     p.setPen(rgba(238, 248, 243, 235))
     p.setFont(ui_font(10.5, QFont.Weight.DemiBold))
-    p.drawText(QRectF(1352, 859, 66, 22), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, "23:14")
+    p.drawText(QRectF(1352, 859, 66, 22), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, clock_text)
     p.setFont(ui_font(9))
     p.setPen(rgba(190, 214, 207, 210))
     p.drawText(QRectF(1344, 877, 74, 18), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, "2026/12/14")
@@ -423,7 +424,27 @@ def render_widget(p: QPainter, widget, x: float, y: float) -> None:
     p.restore()
 
 
-def render_scene(name: str, widgets: list[tuple[object, float, float]], pet_pixmap: QPixmap) -> None:
+class PixmapOverlay:
+    """Places a grabbed dialog pixmap on the staged desktop scene.
+
+    QDialog.render() does not reliably paint its children into a scaled
+    painter, while grab() captures the real polished dialog (with its shadow
+    and native QTimeEdit).  This tiny adapter lets that pixmap use the same
+    layout path as the other widgets.
+    """
+
+    def __init__(self, pixmap: QPixmap, width: int, height: int) -> None:
+        self.pixmap = pixmap
+        self.width = width
+        self.height = height
+
+    def render(self, p: QPainter, _offset: QPoint) -> None:
+        p.drawPixmap(QRectF(0, 0, self.width, self.height), self.pixmap,
+                     QRectF(self.pixmap.rect()))
+
+
+def render_scene(name: str, widgets: list[tuple[object, float, float]], pet_pixmap: QPixmap,
+                 clock_text: str = "23:14") -> None:
     image = QImage(W * S, H * S, QImage.Format.Format_ARGB32_Premultiplied)
     image.fill(QColor("#07171D"))
     p = QPainter(image)
@@ -432,7 +453,7 @@ def render_scene(name: str, widgets: list[tuple[object, float, float]], pet_pixm
     p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
     p.scale(S, S)
     draw_wallpaper(p)
-    draw_taskbar(p, pet_pixmap)
+    draw_taskbar(p, pet_pixmap, clock_text)
     for widget, x, y in widgets:
         render_widget(p, widget, x, y)
     p.end()
@@ -479,11 +500,11 @@ def main() -> None:
     pet2 = PetWindow()
     apply_demo_pose(pet2, "cheer", focus_remaining=24 * 60 + 53, hearts=7, freeze_at=0.68)
     panel = ActionPanel()
-    panel.set_state(76, True, 24 * 60 + 53, False)
+    panel.set_state(76, True, 24 * 60 + 53, False, True, 22, 30)
     panel._hovered = "pat"
     scene2_pet_x, scene2_pet_y = 1140, 600
     panel_x = scene2_pet_x - panel.width() - 16
-    panel_y = 440
+    panel_y = 400
 
     render_scene(
         "02_互动面板",
@@ -493,6 +514,37 @@ def main() -> None:
         ],
         pet_pixmap,
     )
+
+    # ---- scene 3: bedtime schedule and goodnight ritual ----------------
+    pet3 = PetWindow()
+    apply_demo_pose(pet3, "sleepy", freeze_at=0.55)
+    random.seed(731)
+    pet3.spawn_particles("star", 8, pre_age=0.34)
+    pet3.update()
+    goodnight = "22:30 啦。把今天的事交给星星吧。晚安，开拓者，做个好梦。"
+    bubble3 = BubbleWindow()
+    bubble3.prepare_demo(goodnight)
+    pet3_x, pet3_y = 1180, 600
+    bubble3_x = pet3_x + PET_W // 2 - bubble3.width() // 2
+    bubble3_y = pet3_y + SPRITE_Y - 3 + 1 - bubble3.height()
+    dialog = BedtimeDialog(True, 22, 30)
+    dialog.status_label.setText("● 已开启 · 下一次：今晚 22:30 自动进入睡眠")
+    dialog.show()
+    app.processEvents()
+    dialog_overlay = PixmapOverlay(dialog.grab(), dialog.width(), dialog.height())
+    dialog_x, dialog_y = 700, 250
+
+    render_scene(
+        "03_睡前约定",
+        [
+            (dialog_overlay, dialog_x, dialog_y),
+            (bubble3, bubble3_x, bubble3_y),
+            (pet3, pet3_x, pet3_y),
+        ],
+        pet_pixmap,
+        clock_text="22:10",
+    )
+    dialog.close()
     app.quit()
 
 

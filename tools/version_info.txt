@@ -1,8 +1,8 @@
 # UTF-8
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(1, 0, 1, 0),
-    prodvers=(1, 0, 1, 0),
+    filevers=(1, 1, 0, 0),
+    prodvers=(1, 1, 0, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -18,12 +18,12 @@ VSVersionInfo(
           [
             StringStruct('CompanyName', 'Fan-made / Non-official'),
             StringStruct('FileDescription', '流萤 · 萤火桌宠'),
-            StringStruct('FileVersion', '1.0.1.0'),
+            StringStruct('FileVersion', '1.1.0.0'),
             StringStruct('InternalName', 'FireflyPet'),
             StringStruct('LegalCopyright', '粉丝向同人作品，非官方'),
             StringStruct('OriginalFilename', '流萤桌宠.exe'),
             StringStruct('ProductName', '流萤 · 萤火桌宠'),
-            StringStruct('ProductVersion', '1.0.1.0')
+            StringStruct('ProductVersion', '1.1.0.0')
           ]
         )
       ]

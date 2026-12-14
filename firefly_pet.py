@@ -12,14 +12,16 @@ import random
 import sys
 import time
 from collections import deque
+from datetime import datetime
 
 from PySide6.QtCore import QObject, QPoint, QRect, QTimer, Qt
 from PySide6.QtGui import QAction, QCursor, QGuiApplication, QIcon, QPixmap
-from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
+from PySide6.QtWidgets import QApplication, QDialog, QMenu, QSystemTrayIcon
 
 import pet_core as core
 from pet_ui import (
     ActionPanel,
+    BedtimeDialog,
     BubbleWindow,
     DockWindow,
     DOCK_Y_OFFSET,
@@ -48,14 +50,20 @@ class FireflyPetController(QObject):
 
         self.focus_active = False
         self.focus_remaining = 0
-        self.sleeping = False
+        self.sleeping = bool(self.state.sleeping)
         self.recent_lines: deque[str] = deque(maxlen=7)
         self._hidden = False
         self._quitting = False
+        self._bedtime_dialog_open = False
+        self._bedtime_dialog: BedtimeDialog | None = None
 
         self.focus_timer = QTimer(self)
         self.focus_timer.setInterval(1000)
         self.focus_timer.timeout.connect(self._tick_focus)
+
+        self.bedtime_timer = QTimer(self)
+        self.bedtime_timer.setInterval(15000)
+        self.bedtime_timer.timeout.connect(self._check_bedtime)
 
         self._dock_hide_timer = QTimer(self)
         self._dock_hide_timer.setSingleShot(True)
@@ -68,9 +76,12 @@ class FireflyPetController(QObject):
         self._apply_topmost(self.state.topmost)
         self.pet.show()
         self._refresh_ui()
-        self._show_initial_message()
+        due_now = self._check_bedtime()
+        if not self.sleeping and not due_now:
+            self._show_initial_message()
         self._show_dock()
         self._dock_hide_timer.start(5800)
+        self.bedtime_timer.start()
 
     # ------------------------------------------------------------------
     # tray menu
@@ -108,6 +119,8 @@ class FireflyPetController(QObject):
         self.act_feed = QAction("喂一颗蛋糕", self.menu)
         self.act_focus = QAction("启动萤火专注", self.menu)
         self.act_sleep = QAction("休息一下", self.menu)
+        self.act_goodnight = QAction("对她说晚安", self.menu)
+        self.act_bedtime = QAction("睡前约定…", self.menu)
         self.act_topmost = QAction("保持置顶", self.menu)
         self.act_topmost.setCheckable(True)
         self.act_topmost.setChecked(self.state.topmost)
@@ -120,6 +133,8 @@ class FireflyPetController(QObject):
         self.menu.addAction(self.act_feed)
         self.menu.addAction(self.act_focus)
         self.menu.addAction(self.act_sleep)
+        self.menu.addAction(self.act_goodnight)
+        self.menu.addAction(self.act_bedtime)
         self.menu.addSeparator()
         self.menu.addAction(self.act_topmost)
         self.menu.addAction(self.act_quit)
@@ -130,6 +145,8 @@ class FireflyPetController(QObject):
         self.act_feed.triggered.connect(lambda: self._tray_action("feed"))
         self.act_focus.triggered.connect(lambda: self._tray_action("focus"))
         self.act_sleep.triggered.connect(lambda: self._tray_action("sleep"))
+        self.act_goodnight.triggered.connect(lambda: self._tray_action("goodnight"))
+        self.act_bedtime.triggered.connect(self.open_bedtime_dialog)
         self.act_topmost.toggled.connect(self._apply_topmost)
         self.act_quit.triggered.connect(self.quit)
 
@@ -165,6 +182,7 @@ class FireflyPetController(QObject):
             else:
                 self.state.focus_end = None
                 core.save_state(self.state)
+        self.pet.set_sleeping(self.sleeping)
         self.pet.set_focus(self.focus_active, self.focus_remaining)
         self.dock.set_focus_active(self.focus_active)
         self._refresh_panel()
@@ -336,7 +354,9 @@ class FireflyPetController(QObject):
     def _ensure_awake(self) -> None:
         if self.sleeping:
             self.sleeping = False
+            self.state.sleeping = False
             self.pet.set_sleeping(False)
+            core.save_state(self.state)
             self._refresh_ui()
 
     def _add_bond(self, delta: int) -> None:
@@ -360,7 +380,10 @@ class FireflyPetController(QObject):
         if name == "exit":
             self.quit()
             return
-        if self._hidden and name in ("chat", "pat", "feed"):
+        if name == "bedtime":
+            self.open_bedtime_dialog()
+            return
+        if self._hidden and name in ("chat", "pat", "feed", "goodnight"):
             self.show_pet(show_greeting=False)
         if name == "chat":
             self._ensure_awake()
@@ -377,6 +400,8 @@ class FireflyPetController(QObject):
                 self._start_focus()
         elif name == "sleep":
             self._toggle_sleep()
+        elif name == "goodnight":
+            self._goodnight_ritual(auto=False)
         self._refresh_ui()
 
     def do_pat(self) -> None:
@@ -450,7 +475,9 @@ class FireflyPetController(QObject):
     def _toggle_sleep(self) -> None:
         if self.sleeping:
             self.sleeping = False
+            self.state.sleeping = False
             self.pet.set_sleeping(False)
+            core.save_state(self.state)
             line, expression = self._pick(core.WAKE_LINES)
             self.pet.spawn_particles("star", 5)
             self._say(line, expression, hold_ms=4200)
@@ -458,10 +485,126 @@ class FireflyPetController(QObject):
             if self.focus_active:
                 self._stop_focus(completed=False, announce=False)
             self.sleeping = True
+            self.state.sleeping = True
             self.pet.set_sleeping(True)
+            core.save_state(self.state)
             line, expression = self._pick(core.SLEEP_LINES)
             self._say(line, expression=None, duration_ms=4800)
         self._refresh_ui()
+
+    # -- nightly bedtime ritual -------------------------------------------
+    def _check_bedtime(self, now: datetime | None = None) -> bool:
+        """Fire the automatically configured bedtime reminder at most once a night."""
+        if self._bedtime_dialog_open:
+            return False
+        now = now or datetime.now()
+        label = core.bedtime_due_label(
+            now,
+            self.state.bedtime_enabled,
+            self.state.bedtime_hour,
+            self.state.bedtime_minute,
+            self.state.bedtime_last_notified,
+        )
+        if label is None:
+            return False
+        self.state.bedtime_last_notified = label
+        self._goodnight_ritual(auto=True)
+        return True
+
+    def _goodnight_ritual(self, auto: bool = False) -> None:
+        """Enter sleep, whisper good night, and optionally send a tray reminder."""
+        if self.focus_active:
+            self._stop_focus(completed=False, announce=False)
+        self.sleeping = True
+        self.state.sleeping = True
+        self.pet.set_sleeping(True)
+        if not auto and self._hidden:
+            self.show_pet(show_greeting=False)
+        if self.panel.isVisible():
+            self.panel.hide()
+        self.dock.hide()
+
+        line, _expression = self._pick(core.GOODNIGHT_LINES)
+        clock = core.format_bedtime(self.state.bedtime_hour, self.state.bedtime_minute)
+        if auto:
+            reminder = f"已经 {clock} 啦，该睡觉了。{line}"
+            self.tray.showMessage("流萤的晚安提醒", reminder, self.icon, 12000)
+        core.save_state(self.state)
+        shown = f"{clock} 啦。{line}" if auto else line
+        self._say(shown, expression=None, duration_ms=7000 if auto else 5600)
+        if not self._hidden:
+            self.pet.spawn_particles("star", 8)
+        self._refresh_ui()
+
+    def _apply_bedtime_settings(self, enabled: bool, hour: int, minute: int) -> None:
+        self.state.bedtime_enabled = bool(enabled)
+        self.state.bedtime_hour = max(0, min(23, int(hour)))
+        self.state.bedtime_minute = max(0, min(59, int(minute)))
+        # A saved schedule starts with the next occurrence.  If the newly
+        # selected time is already inside tonight's grace window, skip that
+        # occurrence instead of dropping the user into sleep immediately.
+        self.state.bedtime_last_notified = ""
+        if self.state.bedtime_enabled:
+            due = core.bedtime_occurrence_label(
+                datetime.now(), self.state.bedtime_hour, self.state.bedtime_minute
+            )
+            if due is not None:
+                self.state.bedtime_last_notified = due
+        core.save_state(self.state)
+        self._refresh_ui()
+
+    def open_bedtime_dialog(self) -> None:
+        if self._bedtime_dialog_open:
+            return
+        self._bedtime_dialog_open = True
+        self.bubble.hide()
+        self.dock.hide()
+        self.panel.hide()
+        dialog = BedtimeDialog(
+            self.state.bedtime_enabled,
+            self.state.bedtime_hour,
+            self.state.bedtime_minute,
+            parent=self.pet,
+        )
+        self._bedtime_dialog = dialog
+        dialog.adjustSize()
+        available = self._available_rect()
+        x = self.pet.x() + PET_W // 2 - dialog.width() // 2
+        y = self.pet.y() - dialog.height() - 12
+        if y < available.top() + 8:
+            y = self.pet.y() + PET_H + 12
+        x = max(available.left() + 8, min(x, available.right() - dialog.width() - 8))
+        y = max(available.top() + 8, min(y, available.bottom() - dialog.height() - 8))
+        dialog.move(int(x), int(y))
+        accepted = False
+        enabled, hour, minute = self.state.bedtime_enabled, self.state.bedtime_hour, self.state.bedtime_minute
+        say_goodnight = False
+        try:
+            accepted = dialog.exec() == QDialog.DialogCode.Accepted
+            enabled, hour, minute = dialog.values()
+            say_goodnight = dialog.says_goodnight()
+        finally:
+            self._bedtime_dialog = None
+            self._bedtime_dialog_open = False
+            dialog.deleteLater()
+        if accepted:
+            self._apply_bedtime_settings(enabled, hour, minute)
+            if say_goodnight:
+                self._goodnight_ritual(auto=False)
+            elif self.state.bedtime_enabled:
+                self._say(
+                    f"约定好啦。每晚 {core.format_bedtime(hour, minute)}，我会提醒你早点休息。",
+                    "happy",
+                    duration_ms=4600,
+                )
+            else:
+                self._say(
+                    "睡前自动提醒已经关掉啦。想睡的时候，随时对我说晚安。",
+                    "idle",
+                    duration_ms=4400,
+                )
+        # A reminder that became due while the dialog was open may fire now.
+        self._check_bedtime()
 
     # -- visibility / quit ------------------------------------------------
     def hide_pet(self) -> None:
@@ -492,7 +635,11 @@ class FireflyPetController(QObject):
         self._show_dock()
         self._dock_hide_timer.start(5200)
         if show_greeting:
-            self._say_greeting()
+            if self.sleeping:
+                line, _expression = self._pick(core.SLEEP_LINES)
+                self._say(line, expression=None, duration_ms=3600)
+            else:
+                self._say_greeting()
 
     def toggle_visibility(self) -> None:
         if self._hidden:
@@ -515,6 +662,7 @@ class FireflyPetController(QObject):
         self.state.pet_y = self.pet.y()
         core.save_state(self.state)
         self.focus_timer.stop()
+        self.bedtime_timer.stop()
         self._dock_hide_timer.stop()
         self.bubble.hide()
         self.dock.hide()
@@ -555,12 +703,21 @@ class FireflyPetController(QObject):
             self.focus_active,
             self.focus_remaining if self.focus_active else core.FOCUS_SECONDS,
             self.sleeping,
+            self.state.bedtime_enabled,
+            self.state.bedtime_hour,
+            self.state.bedtime_minute,
         )
 
     def _refresh_ui(self) -> None:
         self.act_visibility.setText("显示流萤" if self._hidden else "隐藏流萤")
         self.act_focus.setText("结束萤火专注" if self.focus_active else "启动萤火专注")
         self.act_sleep.setText("唤醒流萤" if self.sleeping else "休息一下")
+        if self.state.bedtime_enabled:
+            self.act_bedtime.setText(
+                f"睡前约定…（每晚 {core.format_bedtime(self.state.bedtime_hour, self.state.bedtime_minute)}）"
+            )
+        else:
+            self.act_bedtime.setText("睡前约定…（已关闭）")
         self.act_topmost.blockSignals(True)
         self.act_topmost.setChecked(bool(self.state.topmost))
         self.act_topmost.blockSignals(False)

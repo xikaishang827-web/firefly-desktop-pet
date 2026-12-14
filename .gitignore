@@ -17,6 +17,8 @@ q_sources_work/
 desktop_running.png
 流萤桌宠_作业提交包.zip
 tools/process_q_assets.py
+screenshots/_raw/
+screenshots/_*.png
 
 # Editors and OS files
 .idea/
