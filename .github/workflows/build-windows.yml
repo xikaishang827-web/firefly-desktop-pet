@@ -33,7 +33,13 @@ jobs:
       - name: Build single-file Windows exe
         shell: pwsh
         run: |
-          python -m PyInstaller --noconfirm --clean --onefile --windowed --name FireflyPet --icon "assets\firefly.ico" --add-data "assets;assets" --version-file "tools\version_info.txt" --distpath "dist" --workpath "build" --specpath "build" "firefly_pet.py"
+          $root = (Get-Location).Path
+          $icon = Join-Path $root "assets\firefly.ico"
+          $assets = Join-Path $root "assets"
+          $version = Join-Path $root "tools\version_info.txt"
+          New-Item -ItemType Directory -Force -Path (Join-Path $root "build") | Out-Null
+          python -m PyInstaller --noconfirm --clean --onefile --windowed --name FireflyPet --icon $icon --add-data "$assets;assets" --version-file $version --distpath (Join-Path $root "dist") --workpath (Join-Path $root "build") --specpath (Join-Path $root "build") (Join-Path $root "firefly_pet.py")
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Test-Path "dist\FireflyPet.exe")) { throw "FireflyPet.exe was not produced" }
           Get-Item "dist\FireflyPet.exe" | Select-Object Name, Length, LastWriteTime
           Get-FileHash "dist\FireflyPet.exe" -Algorithm SHA256
