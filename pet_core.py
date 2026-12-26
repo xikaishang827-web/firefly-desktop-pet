@@ -11,14 +11,14 @@ import random
 import sys
 import tempfile
 import time
-from dataclasses import asdict, dataclass
-from datetime import datetime, timedelta
+from dataclasses import asdict, dataclass, field
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Iterable, Sequence
 
 APP_NAME = "流萤 · 萤火桌宠"
 APP_TITLE = "萤火桌宠"
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 FOCUS_SECONDS = 25 * 60
 MAX_BOND = 100
 DEFAULT_BOND = 68
@@ -29,6 +29,16 @@ DEFAULT_BEDTIME_ENABLED = True
 DEFAULT_BEDTIME_HOUR = 22
 DEFAULT_BEDTIME_MINUTE = 30
 BEDTIME_GRACE_HOURS = 4
+
+# 「情感陪伴」：久坐与喝水提醒的默认间隔（分钟），以及提醒文案的冷却。
+DEFAULT_SIT_INTERVAL_MIN = 60
+DEFAULT_WATER_INTERVAL_MIN = 45
+REMINDER_MIN_INTERVAL_MIN = 20  # 同类提醒至少间隔这么久，避免刷屏
+IDLE_RESET_SECONDS = 90  # 鼠标/键盘静默超过该时间视为已经离开座位
+
+# 「实用工具」：待办与倒数日的持久化文件名。
+TODO_FILE = "todos.json"
+ANNIVERSARY_FILE = "anniversaries.json"
 
 # Each entry is (spoken line, expression frame).
 GREETINGS: list[tuple[str, str]] = [
@@ -112,6 +122,53 @@ WAKE_LINES: list[tuple[str, str]] = [
     ("唔，睡得有点迷糊。现在是什么时候了？", "shy"),
 ]
 
+SIT_LINES: list[tuple[str, str]] = [
+    ("已经坐了挺久啦……要不要站起来，活动一下肩膀？", "confused"),
+    ("唔，一直盯着屏幕，眼睛也会累的。起来走走吧，我在这儿等你。", "worried"),
+    ("开拓者，伸展一下手指，看看窗外的远处吧。", "idle"),
+    ("悄悄说：久坐对腰不好哦。我陪你一起站起来！", "shy"),
+]
+
+WATER_LINES: list[tuple[str, str]] = [
+    ("叮——喝水时间到！保持水润，才有力气继续冒险。", "wink"),
+    ("嗯……喉咙有没有干干的？去喝一口水再回来吧。", "idle"),
+    ("流萤检查过了，你的水杯需要支援啦！", "surprised"),
+]
+
+HOURLY_LINES: dict[int, tuple[str, str]] = {
+    7: ("早上好，开拓者。新的一天，也请多多指教。", "happy"),
+    12: ("中午啦，吃过饭了吗？别忘了稍作休息。", "idle"),
+    18: ("傍晚了呢。今天的辛苦，就到这里吧。", "idle"),
+    22: ("夜深了……如果还不困，就再陪我一会儿吧。", "sleepy"),
+}
+
+DAYTIME_HELLO: list[tuple[str, str]] = [
+    ("早上好呀，开拓者。今天也是适合出发的日子。", "happy"),
+    ("早安。萤火虫们都睡了，换我陪你。", "idle"),
+]
+
+AFTERNOON_HELLO: list[tuple[str, str]] = [
+    ("下午好。阳光正好，适合慢慢做事。", "idle"),
+    ("午后的风很轻，要一起歇一会儿吗？", "shy"),
+]
+
+EVENING_HELLO: list[tuple[str, str]] = [
+    ("晚上好。辛苦了一天，慢慢来就好。", "idle"),
+    ("夜晚的萤火最亮。我在这里陪你。", "shy"),
+]
+
+# 农历/节气复杂的节日不内置，只覆盖公历固定日期；括号内是给流萤的称呼。
+HOLIDAY_LINES: dict[tuple[int, int], list[tuple[str, str]]] = {
+    (1, 1): [("新年快乐，开拓者！今年的每一步，都有我陪你。", "cheer")],
+    (2, 14): [("今天是情人节……那个，这个蛋糕，分你一半。", "shy")],
+    (5, 1): [("劳动节快乐！记得让手和眼睛都休息一下。", "wink")],
+    (6, 1): [("儿童节快乐。今天，我们都是小孩子。", "happy")],
+    (10, 1): [("假期开始啦！想好要去哪里玩了吗？", "excited")],
+    (12, 24): [("平安夜呢。愿你今晚被温柔的光包围。", "shy")],
+    (12, 25): [("圣诞节快乐！我准备了小小的星星礼物。", "wink")],
+    (12, 31): [("今年的最后一天。谢谢你陪我走过，明年也请多指教。", "happy")],
+}
+
 
 def resource_path(*parts: str) -> Path:
     """Resolve bundled files both from source and from a PyInstaller one-file exe."""
@@ -156,6 +213,20 @@ class PetState:
     bedtime_hour: int = DEFAULT_BEDTIME_HOUR
     bedtime_minute: int = DEFAULT_BEDTIME_MINUTE
     bedtime_last_notified: str = ""
+    # 情感陪伴
+    sit_enabled: bool = True
+    sit_interval_min: int = DEFAULT_SIT_INTERVAL_MIN
+    sit_last_ts: float = 0.0
+    sit_last_input: float = 0.0
+    water_enabled: bool = True
+    water_interval_min: int = DEFAULT_WATER_INTERVAL_MIN
+    water_last_ts: float = 0.0
+    hourly_chime_enabled: bool = True
+    hourly_last_label: str = ""
+    last_greeting_slot: str = ""
+    # 实用工具
+    screen_seconds_today: int = 0
+    screen_day: str = ""
 
     def clamp(self) -> "PetState":
         self.bond = max(0, min(MAX_BOND, int(self.bond)))
@@ -189,6 +260,39 @@ class PetState:
                 datetime.strptime(self.bedtime_last_notified, "%Y-%m-%d")
             except ValueError:
                 self.bedtime_last_notified = ""
+        self.sit_enabled = bool(self.sit_enabled)
+        try:
+            self.sit_interval_min = max(10, min(240, int(self.sit_interval_min)))
+        except (TypeError, ValueError):
+            self.sit_interval_min = DEFAULT_SIT_INTERVAL_MIN
+        try:
+            self.sit_last_ts = float(self.sit_last_ts)
+        except (TypeError, ValueError):
+            self.sit_last_ts = 0.0
+        try:
+            self.sit_last_input = float(self.sit_last_input)
+        except (TypeError, ValueError):
+            self.sit_last_input = 0.0
+        self.water_enabled = bool(self.water_enabled)
+        try:
+            self.water_interval_min = max(10, min(180, int(self.water_interval_min)))
+        except (TypeError, ValueError):
+            self.water_interval_min = DEFAULT_WATER_INTERVAL_MIN
+        try:
+            self.water_last_ts = float(self.water_last_ts)
+        except (TypeError, ValueError):
+            self.water_last_ts = 0.0
+        self.hourly_chime_enabled = bool(self.hourly_chime_enabled)
+        if not isinstance(self.hourly_last_label, str):
+            self.hourly_last_label = ""
+        if not isinstance(self.last_greeting_slot, str):
+            self.last_greeting_slot = ""
+        try:
+            self.screen_seconds_today = max(0, min(24 * 3600, int(self.screen_seconds_today)))
+        except (TypeError, ValueError):
+            self.screen_seconds_today = 0
+        if not isinstance(self.screen_day, str):
+            self.screen_day = ""
         return self
 
 
@@ -278,6 +382,192 @@ def next_bedtime(now: datetime, enabled: bool, hour: int, minute: int) -> dateti
     if scheduled <= now:
         scheduled += timedelta(days=1)
     return scheduled
+
+
+# ---------------------------------------------------------------------------
+# 情感陪伴：久坐 / 喝水 / 整点 / 时段问候 / 节日
+# ---------------------------------------------------------------------------
+def reminder_due(last_ts: float, interval_min: int, now_ts: float | None = None) -> bool:
+    """True when ``interval_min`` minutes have passed since ``last_ts``."""
+    if interval_min <= 0:
+        return False
+    now_ts = time.time() if now_ts is None else now_ts
+    return (now_ts - float(last_ts or 0)) >= interval_min * 60
+
+
+def mark_reminder(state: PetState, kind: str, now_ts: float | None = None) -> None:
+    """Record that a sit/water reminder has just been sent."""
+    now_ts = time.time() if now_ts is None else now_ts
+    if kind == "sit":
+        state.sit_last_ts = now_ts
+    elif kind == "water":
+        state.water_last_ts = now_ts
+
+
+def hour_slot(hh: int) -> str:
+    """Map an hour onto a greeting slot for hello messages."""
+    hh = max(0, min(23, int(hh)))
+    if 5 <= hh < 11:
+        return "morning"
+    if 11 <= hh < 17:
+        return "afternoon"
+    if 17 <= hh < 23:
+        return "evening"
+    return "night"
+
+
+def hello_bank_for(now: datetime) -> Sequence[tuple[str, str]]:
+    slot = hour_slot(now.hour)
+    if slot == "morning":
+        return DAYTIME_HELLO
+    if slot == "afternoon":
+        return AFTERNOON_HELLO
+    if slot == "evening":
+        return EVENING_HELLO
+    return GOODNIGHT_LINES  # late night: reuse the sleepy good-night bank
+
+
+def hourly_chime_label(now: datetime) -> str | None:
+    """Return 'YYYY-MM-DD HH' when this hour has a chime line, else None."""
+    line = HOURLY_LINES.get(int(now.hour))
+    if line is None:
+        return None
+    return now.strftime("%Y-%m-%d %H")
+
+
+def hourly_chime_due(now: datetime, enabled: bool, last_label: str) -> str | None:
+    if not enabled:
+        return None
+    label = hourly_chime_label(now)
+    if label is None or label == last_label:
+        return None
+    return label
+
+
+def holiday_lines_for(now: datetime) -> Sequence[tuple[str, str]]:
+    key = (int(now.month), int(now.day))
+    return HOLIDAY_LINES.get(key, [])
+
+
+def chime_line_for(now: datetime) -> tuple[str, str] | None:
+    """Prefer a holiday line; fall back to the curated hourly line."""
+    holiday = holiday_lines_for(now)
+    if holiday:
+        return random.choice(holiday)
+    hourly = HOURLY_LINES.get(int(now.hour))
+    if hourly is not None:
+        return hourly
+    return None
+
+
+# ---------------------------------------------------------------------------
+# 实用工具：待办 / 倒数日
+# ---------------------------------------------------------------------------
+def _load_json_list(path: Path) -> list[dict]:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return []
+    if not isinstance(raw, list):
+        return []
+    return [item for item in raw if isinstance(item, dict)]
+
+
+def _save_json_list(path: Path, items: list[dict]) -> bool:
+    temp = path.with_suffix(".json.tmp")
+    try:
+        temp.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(temp, path)
+        return True
+    except OSError:
+        try:
+            temp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False
+
+
+def _clean_todo(item: dict) -> dict | None:
+    text = str(item.get("text", "")).strip()[:200]
+    if not text:
+        return None
+    return {
+        "text": text,
+        "done": bool(item.get("done")),
+        "created": str(item.get("created", ""))[:32],
+    }
+
+
+def load_todos() -> list[dict]:
+    cleaned = []
+    for item in _load_json_list(data_dir() / TODO_FILE):
+        todo = _clean_todo(item)
+        if todo is not None:
+            cleaned.append(todo)
+    return cleaned
+
+
+def save_todos(items: list[dict]) -> bool:
+    clean = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        todo = _clean_todo(item)
+        if todo is not None:
+            clean.append(todo)
+    return _save_json_list(data_dir() / TODO_FILE, clean)
+
+
+def load_anniversaries() -> list[dict]:
+    return _load_json_list(data_dir() / ANNIVERSARY_FILE)
+
+
+def save_anniversaries(items: list[dict]) -> bool:
+    clean = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name", "")).strip()[:60]
+        raw_date = str(item.get("date", "")).strip()
+        try:
+            parsed = datetime.strptime(raw_date, "%Y-%m-%d").date()
+        except (TypeError, ValueError):
+            continue
+        if not name:
+            name = parsed.strftime("%m-%d")
+        clean.append({"name": name, "date": parsed.isoformat()})
+    return _save_json_list(data_dir() / ANNIVERSARY_FILE, clean)
+
+
+def days_until(target: date, today: date | None = None) -> int:
+    today = date.today() if today is None else today
+    delta = (target - today).days
+    if delta < 0:
+        # next year's occurrence
+        try:
+            target = target.replace(year=today.year + 1)
+        except ValueError:  # Feb 29
+            target = date(today.year + 1, 2, 28)
+        delta = (target - today).days
+    return delta
+
+
+def upcoming_anniversary(now: datetime | None = None,
+                         items: Sequence[dict] | None = None) -> dict | None:
+    """Return the anniversary happening soonest, with a computed ``days`` field."""
+    now = now or datetime.now()
+    entries = list(items if items is not None else load_anniversaries())
+    best: dict | None = None
+    for item in entries:
+        try:
+            target = datetime.strptime(str(item.get("date", "")), "%Y-%m-%d").date()
+        except (TypeError, ValueError):
+            continue
+        candidate = dict(item)
+        candidate["days"] = days_until(target, now.date())
+        if best is None or candidate["days"] < best["days"]:
+            best = candidate
+    return best
 
 
 def pick_line(bank: Sequence[tuple[str, str]], recent: Iterable[str] | None = None) -> tuple[str, str]:

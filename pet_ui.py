@@ -1162,6 +1162,9 @@ class PetWindow(QWidget):
         self._press_hit = False
         self._dragging = False
         self._dragged = False
+        self._drag_start_ts: float = 0.0
+        self._wobble_until: float = 0.0
+        self._look_target: QPointF | None = None
         self._allow_close = False
 
         self._clock = QElapsedTimer()
@@ -1173,6 +1176,10 @@ class PetWindow(QWidget):
         self._tick_timer = QTimer(self)
         self._tick_timer.setInterval(33)
         self._tick_timer.timeout.connect(self._tick)
+
+        self._gaze_timer = QTimer(self)
+        self._gaze_timer.setInterval(120)
+        self._gaze_timer.timeout.connect(self._poll_gaze)
 
         self._blink_timer = QTimer(self)
         self._blink_timer.setSingleShot(True)
@@ -1223,6 +1230,8 @@ class PetWindow(QWidget):
     def current_pixmap(self) -> QPixmap:
         if self._blink_on and self._base_expression not in ("sleepy",):
             return self._frames["blink"]
+        if self._dragging and self._dragged:
+            return self._frames.get("surprised", self._frames["idle"])
         return self._frames.get(self._base_expression, self._frames["idle"])
 
     def _schedule_blink(self) -> None:
@@ -1308,6 +1317,11 @@ class PetWindow(QWidget):
             self._particles = [p for p in self._particles if p.age < p.ttl]
         self.update()
 
+    def _poll_gaze(self) -> None:
+        if self._frozen_at is not None:
+            return
+        self.update_look_target(QCursor.pos())
+
     # -- demo / timer helpers ---------------------------------------------
     def freeze_for_demo(self, at: float | None = None) -> None:
         self.stop_timers()
@@ -1317,6 +1331,7 @@ class PetWindow(QWidget):
         self._tick_timer.stop()
         self._blink_timer.stop()
         self._expression_timer.stop()
+        self._gaze_timer.stop()
         self._blink_on = False
 
     # -- painting ----------------------------------------------------------
@@ -1360,15 +1375,23 @@ class PetWindow(QWidget):
             p.drawEllipse(QPointF(fx, fy), 1.0 + scale * 0.5, 1.0 + scale * 0.5)
         p.setOpacity(1.0)
 
-        # sprite with a very light float / sway
+        # sprite with a very light float / sway (plus drag wobble + cursor gaze)
         bob = (0.25 if self._sleeping else 1.0) * math.sin(t * math.tau / 3.1) * 2.0
-        sway = 0.0 if self._sleeping else math.sin(t * math.tau / 4.9 + 0.8) * 0.75
+        now_mono = time.monotonic()
+        wobbling = now_mono < self._wobble_until
+        if wobbling:
+            decay = max(0.0, (self._wobble_until - now_mono) / 0.55)
+            sway = math.sin(now_mono * math.tau * 6.5) * 5.5 * decay
+            bob += math.sin(now_mono * math.tau * 4.2) * 3.0 * decay
+        else:
+            sway = 0.0 if self._sleeping else math.sin(t * math.tau / 4.9 + 0.8) * 0.75
+        gaze = self._look_offset()
         origin = QPointF(PET_W / 2, SPRITE_Y + SPRITE_SIZE * 0.95)
         p.save()
         p.translate(origin)
         p.rotate(sway)
         p.translate(-origin)
-        p.drawPixmap(SPRITE_X, SPRITE_Y + bob, self.current_pixmap())
+        p.drawPixmap(SPRITE_X + int(round(gaze.x())), SPRITE_Y + int(round(bob + gaze.y())), self.current_pixmap())
         p.restore()
 
         # tiny focus pill
@@ -1462,6 +1485,7 @@ class PetWindow(QWidget):
             self._press_window = self.pos()
             self._dragging = True
             self._dragged = False
+            self._drag_start_ts = time.monotonic()
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
             event.accept()
             return
@@ -1481,12 +1505,42 @@ class PetWindow(QWidget):
         self._update_cursor(point)
         event.accept()
 
+    def update_look_target(self, global_pos: QPoint | None) -> None:
+        """Feed the cursor position for subtle eye/head attention."""
+        if global_pos is None:
+            self._look_target = None
+            self.update()
+            return
+        local = self.mapFromGlobal(global_pos)
+        if QRectF(SPRITE_X - 60, SPRITE_Y - 60, SPRITE_SIZE + 120, SPRITE_SIZE + 120).contains(QPointF(local)):
+            self._look_target = QPointF(local)
+        else:
+            self._look_target = None
+        self.update()
+
+    def _look_offset(self) -> QPointF:
+        """A few-pixel lean of the sprite toward the cursor (never while sleeping)."""
+        if self._sleeping or self._look_target is None:
+            return QPointF(0.0, 0.0)
+        face = QPointF(PET_W / 2, SPRITE_Y + SPRITE_SIZE * 0.32)
+        delta = self._look_target - face
+        distance = math.hypot(delta.x(), delta.y())
+        if distance < 24:
+            return QPointF(0.0, 0.0)
+        strength = min(1.0, (distance - 24) / 240.0) * 3.2
+        return QPointF(delta.x() / distance * strength, delta.y() / distance * strength * 0.6)
+
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton and self._dragging:
             was_dragged = self._dragged
+            held_for = time.monotonic() - self._drag_start_ts
             self._dragging = False
             self._dragged = False
             if was_dragged:
+                # 被拎起来又放下：晃一下，再切换成晕乎乎的表情。
+                self._wobble_until = time.monotonic() + 0.55
+                if held_for >= 0.9:
+                    self.set_expression("dizzy", hold_ms=1600)
                 self.moveFinished.emit()
                 self.setCursor(Qt.CursorShape.OpenHandCursor if self._hit(event.position()) else Qt.CursorShape.ArrowCursor)
             else:
@@ -1511,10 +1565,13 @@ class PetWindow(QWidget):
         if not self._tick_timer.isActive():
             self._last_tick = time.monotonic()
             self._tick_timer.start()
+        if not self._gaze_timer.isActive():
+            self._gaze_timer.start()
         self._schedule_blink()
 
     def hideEvent(self, event) -> None:  # noqa: N802
         self.stop_timers()
+        self._gaze_timer.stop()
         super().hideEvent(event)
 
 

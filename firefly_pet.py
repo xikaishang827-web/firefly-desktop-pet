@@ -65,6 +65,12 @@ class FireflyPetController(QObject):
         self.bedtime_timer.setInterval(15000)
         self.bedtime_timer.timeout.connect(self._check_bedtime)
 
+        # 陪伴调度：每 30 秒检查一次久坐/喝水/整点/时段问候，并累计屏幕时长。
+        self.care_timer = QTimer(self)
+        self.care_timer.setInterval(30000)
+        self.care_timer.timeout.connect(self._tick_care)
+        self._last_input_ts = time.time()
+
         self._dock_hide_timer = QTimer(self)
         self._dock_hide_timer.setSingleShot(True)
         self._dock_hide_timer.timeout.connect(self._hide_dock_if_idle)
@@ -82,6 +88,8 @@ class FireflyPetController(QObject):
         self._show_dock()
         self._dock_hide_timer.start(5800)
         self.bedtime_timer.start()
+        self.care_timer.start()
+        self._reset_idle_clock()
 
     # ------------------------------------------------------------------
     # tray menu
@@ -121,6 +129,17 @@ class FireflyPetController(QObject):
         self.act_sleep = QAction("休息一下", self.menu)
         self.act_goodnight = QAction("对她说晚安", self.menu)
         self.act_bedtime = QAction("睡前约定…", self.menu)
+        self.act_sit = QAction("久坐提醒：开", self.menu)
+        self.act_sit.setCheckable(True)
+        self.act_sit.setChecked(self.state.sit_enabled)
+        self.act_water = QAction("喝水提醒：开", self.menu)
+        self.act_water.setCheckable(True)
+        self.act_water.setChecked(self.state.water_enabled)
+        self.act_hourly = QAction("整点问候：开", self.menu)
+        self.act_hourly.setCheckable(True)
+        self.act_hourly.setChecked(self.state.hourly_chime_enabled)
+        self.act_todo = QAction("待办清单…", self.menu)
+        self.act_anniversary = QAction("倒数日…", self.menu)
         self.act_topmost = QAction("保持置顶", self.menu)
         self.act_topmost.setCheckable(True)
         self.act_topmost.setChecked(self.state.topmost)
@@ -136,6 +155,12 @@ class FireflyPetController(QObject):
         self.menu.addAction(self.act_goodnight)
         self.menu.addAction(self.act_bedtime)
         self.menu.addSeparator()
+        self.menu.addAction(self.act_sit)
+        self.menu.addAction(self.act_water)
+        self.menu.addAction(self.act_hourly)
+        self.menu.addAction(self.act_todo)
+        self.menu.addAction(self.act_anniversary)
+        self.menu.addSeparator()
         self.menu.addAction(self.act_topmost)
         self.menu.addAction(self.act_quit)
 
@@ -147,6 +172,11 @@ class FireflyPetController(QObject):
         self.act_sleep.triggered.connect(lambda: self._tray_action("sleep"))
         self.act_goodnight.triggered.connect(lambda: self._tray_action("goodnight"))
         self.act_bedtime.triggered.connect(self.open_bedtime_dialog)
+        self.act_sit.toggled.connect(self._set_sit_enabled)
+        self.act_water.toggled.connect(self._set_water_enabled)
+        self.act_hourly.toggled.connect(self._set_hourly_enabled)
+        self.act_todo.triggered.connect(self.manage_todos)
+        self.act_anniversary.triggered.connect(self.manage_anniversaries)
         self.act_topmost.toggled.connect(self._apply_topmost)
         self.act_quit.triggered.connect(self.quit)
 
@@ -493,6 +523,144 @@ class FireflyPetController(QObject):
         self._refresh_ui()
 
     # -- nightly bedtime ritual -------------------------------------------
+    # -- 情感陪伴 / 实用工具 ------------------------------------------------
+    def _reset_idle_clock(self) -> None:
+        self._last_input_ts = time.time()
+
+    def note_user_input(self) -> None:
+        """Called whenever the user interacts with the pet or its overlays."""
+        self._last_input_ts = time.time()
+
+    def _tick_care(self, now: datetime | None = None) -> None:
+        """Run the sit / water / hourly / greeting schedulers every 30 seconds."""
+        self._accumulate_care_time()
+        if self._hidden or self.sleeping or self._bedtime_dialog_open:
+            return
+        now = now or datetime.now()
+
+        # 1) hourly chime / holiday greeting (highest priority, once per hour)
+        chime = core.hourly_chime_due(now, self.state.hourly_chime_enabled,
+                                      self.state.hourly_last_label)
+        if chime:
+            self.state.hourly_last_label = chime
+            line, expression = core.chime_line_for(now) or ("到点啦。", "idle")
+            core.save_state(self.state)
+            self._say(line, expression, hold_ms=5200)
+            return
+
+        # 2) session greeting per time-of-day slot (once per app run slot)
+        slot = core.hour_slot(now.hour)
+        if slot != "night" and self.state.last_greeting_slot != slot:
+            self.state.last_greeting_slot = slot
+            core.save_state(self.state)
+            bank = list(core.hello_bank_for(now))
+            holiday = core.holiday_lines_for(now)
+            if holiday:
+                bank = list(holiday) + bank
+            line, expression = self._pick(bank)
+            self._say(line, expression, hold_ms=5000)
+            return
+
+        # 3) sit reminder: only while the user is actively at the computer
+        idle_for = time.time() - self._last_input_ts
+        if self.state.sit_enabled and idle_for < core.IDLE_RESET_SECONDS:
+            if core.reminder_due(self.state.sit_last_ts, self.state.sit_interval_min):
+                core.mark_reminder(self.state, "sit")
+                core.save_state(self.state)
+                line, expression = self._pick(core.SIT_LINES)
+                self._say(line, expression, hold_ms=5200)
+                return
+
+        # 4) water reminder
+        if self.state.water_enabled and core.reminder_due(self.state.water_last_ts,
+                                                          self.state.water_interval_min):
+            core.mark_reminder(self.state, "water")
+            core.save_state(self.state)
+            line, expression = self._pick(core.WATER_LINES)
+            self._say(line, expression, hold_ms=5000)
+
+    def _accumulate_care_time(self) -> None:
+        _accumulate_screen_time(self.state, 30)
+
+    def _set_sit_enabled(self, on: bool) -> None:
+        self.state.sit_enabled = bool(on)
+        if on:
+            core.mark_reminder(self.state, "sit")
+        core.save_state(self.state)
+        self._refresh_ui()
+
+    def _set_water_enabled(self, on: bool) -> None:
+        self.state.water_enabled = bool(on)
+        if on:
+            core.mark_reminder(self.state, "water")
+        core.save_state(self.state)
+        self._refresh_ui()
+
+    def _set_hourly_enabled(self, on: bool) -> None:
+        self.state.hourly_chime_enabled = bool(on)
+        core.save_state(self.state)
+        self._refresh_ui()
+
+    # -- 待办清单 -----------------------------------------------------------
+    def manage_todos(self) -> None:
+        todos = core.load_todos()
+        pending = [f"{'☑' if t['done'] else '☐'} {t['text']}" for t in todos]
+        text, ok = QInputDialog.getMultiLineText(
+            None, "待办清单 · 流萤",
+            "每行一条待办；行首 ☑ 表示已完成：\n",
+            "\n".join(pending),
+        )
+        if not ok:
+            return
+        items = []
+        now_label = datetime.now().strftime("%Y-%m-%d %H:%M")
+        for raw in text.splitlines():
+            raw = raw.strip()
+            if not raw:
+                continue
+            done = raw.startswith("☑")
+            body = raw.lstrip("☑☐ ").strip()
+            if not body:
+                continue
+            items.append({"text": body, "done": done, "created": now_label})
+        core.save_todos(items)
+        remaining = sum(1 for item in items if not item["done"])
+        if remaining:
+            self._say(f"记好啦，还有 {remaining} 件事在等你。加油，我陪着你。", "happy")
+        elif items:
+            self._say("全部完成！今天的你超厉害！", "cheer")
+        else:
+            self._say("待办清单空空的，轻轻松松。", "idle")
+
+    # -- 倒数日 -------------------------------------------------------------
+    def manage_anniversaries(self) -> None:
+        items = core.load_anniversaries()
+        current = "\n".join(f"{item['date']} {item['name']}" for item in items)
+        text, ok = QInputDialog.getMultiLineText(
+            None, "倒数日 · 流萤",
+            "每行一条：YYYY-MM-DD 名称（例如 2027-06-07 生日）。\n留空保存即清空全部：\n",
+            current,
+        )
+        if not ok:
+            return
+        parsed = []
+        for raw in text.splitlines():
+            raw = raw.strip()
+            if not raw:
+                continue
+            parts = raw.split(None, 1)
+            pair = {"date": parts[0], "name": parts[1] if len(parts) > 1 else ""}
+            if pair not in parsed:
+                parsed.append(pair)
+        core.save_anniversaries(parsed)
+        upcoming = core.upcoming_anniversary(datetime.now(), parsed)
+        if upcoming is None:
+            self._say("倒数日清空啦。想记的日子，随时告诉我。", "idle")
+            return
+        days = upcoming["days"]
+        when = "今天" if days == 0 else f"还有 {days} 天"
+        self._say(f"{upcoming['name']}{when}就到啦！别忘记哦。", "happy")
+
     def _check_bedtime(self, now: datetime | None = None) -> bool:
         """Fire the automatically configured bedtime reminder at most once a night."""
         if self._bedtime_dialog_open:
@@ -663,6 +831,7 @@ class FireflyPetController(QObject):
         core.save_state(self.state)
         self.focus_timer.stop()
         self.bedtime_timer.stop()
+        self.care_timer.stop()
         self._dock_hide_timer.stop()
         self.bubble.hide()
         self.dock.hide()
@@ -718,11 +887,31 @@ class FireflyPetController(QObject):
             )
         else:
             self.act_bedtime.setText("睡前约定…（已关闭）")
+        self.act_sit.blockSignals(True)
+        self.act_sit.setChecked(bool(self.state.sit_enabled))
+        self.act_sit.setText(f"久坐提醒：{'开' if self.state.sit_enabled else '关'}（每 {self.state.sit_interval_min} 分钟）")
+        self.act_sit.blockSignals(False)
+        self.act_water.blockSignals(True)
+        self.act_water.setChecked(bool(self.state.water_enabled))
+        self.act_water.setText(f"喝水提醒：{'开' if self.state.water_enabled else '关'}（每 {self.state.water_interval_min} 分钟）")
+        self.act_water.blockSignals(False)
+        self.act_hourly.blockSignals(True)
+        self.act_hourly.setChecked(bool(self.state.hourly_chime_enabled))
+        self.act_hourly.blockSignals(False)
         self.act_topmost.blockSignals(True)
         self.act_topmost.setChecked(bool(self.state.topmost))
         self.act_topmost.blockSignals(False)
         self.dock.set_focus_active(self.focus_active)
         self._refresh_panel()
+
+
+def _accumulate_screen_time(state, seconds: int) -> None:
+    """Roll the daily screen-time counter at midnight (kept module-level for tests)."""
+    today = datetime.now().strftime("%Y-%m-%d")
+    if state.screen_day != today:
+        state.screen_day = today
+        state.screen_seconds_today = 0
+    state.screen_seconds_today = min(24 * 3600, state.screen_seconds_today + max(0, seconds))
 
 
 def main() -> int:

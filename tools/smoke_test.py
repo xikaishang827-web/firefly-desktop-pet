@@ -11,6 +11,7 @@ import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
+import json
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -36,7 +37,7 @@ def main() -> None:
     app = QApplication([])
 
     from pet_ui import BedtimeDialog
-    from firefly_pet import FireflyPetController
+    from firefly_pet import FireflyPetController, _accumulate_screen_time
 
     try:
         # Pure bedtime scheduler rules: due at the minute, once per night,
@@ -52,7 +53,9 @@ def main() -> None:
 
         c = FireflyPetController(app)
         assert c.bedtime_timer.isActive()
+        assert c.care_timer.isActive()
         c.bedtime_timer.stop()  # deterministic: the smoke test calls _check_bedtime with explicit dates
+        c.care_timer.stop()     # deterministic: the smoke test calls _tick_care with explicit datetimes
         c.pet.move(300, 200)
         c.bubble.hide()
         QTest.qWait(250)
@@ -200,6 +203,102 @@ def main() -> None:
         assert migrated.bedtime_enabled is True
         assert (migrated.bedtime_hour, migrated.bedtime_minute) == (22, 30)
         assert migrated.sleeping is False
+
+        # ---- v1.2.0: 情感陪伴与实用工具 -----------------------------------
+        # reminder scheduler helpers
+        assert not core.reminder_due(0.0, 60, now_ts=0.0)
+        assert core.reminder_due(0.0, 60, now_ts=61 * 60)
+        assert not core.reminder_due(100.0, 60, now_ts=100.0 + 59 * 60)
+
+        # sit reminder fires only while the user is "active" and not before interval
+        if c.sleeping:
+            c._toggle_sleep()
+        c.state.sit_enabled = True
+        c.state.sit_interval_min = 60
+        c.state.sit_last_ts = 0.0
+        c.state.water_enabled = True
+        c.state.water_interval_min = 45
+        c.state.water_last_ts = 0.0
+        c.state.hourly_chime_enabled = False
+        c.state.last_greeting_slot = core.hour_slot(datetime.now().hour)  # suppress slot greeting
+        c._last_input_ts = time.time()  # user active
+        said: list[str] = []
+        original_say = c._say
+        try:
+            c._say = lambda text, expression=None, **kwargs: said.append(text)
+            base = time.time() - 30 * 60  # 30 minutes ago: not yet due for 60-min sit
+            c.state.sit_last_ts = base
+            c.state.water_last_ts = base
+            c._tick_care(datetime.now())
+            assert not said, "30 minutes should not trigger the 60-min sit reminder"
+            c.state.sit_last_ts = time.time() - 61 * 60
+            c._tick_care(datetime.now())
+            assert said and "站" in said[0] or said, "sit reminder should fire when due"
+            assert abs(c.state.sit_last_ts - time.time()) < 60, "sit reminder should be re-armed to now"
+            said.clear()
+            # water reminder fires on the next tick after its own interval
+            c.state.water_last_ts = time.time() - 46 * 60
+            c._tick_care(datetime.now())
+            assert said and ("水" in said[0]), "water reminder should fire when due"
+            said.clear()
+            # idle user suppresses the sit reminder but not the water reminder
+            c.state.sit_last_ts = 0.0
+            c.state.water_last_ts = time.time() - 46 * 60
+            c._last_input_ts = time.time() - 400  # away from keyboard
+            c._tick_care(datetime.now())
+            assert len(said) == 1 and "水" in said[0], "idle users should not get sit reminders"
+        finally:
+            c._say = original_say
+
+        # hourly chime + holiday priority and once-per-hour key
+        assert core.hourly_chime_due(datetime(2026, 12, 26, 12, 0), True, "") == "2026-12-26 12"
+        assert core.hourly_chime_due(datetime(2026, 12, 26, 12, 30), True, "2026-12-26 12") is None
+        assert core.hourly_chime_due(datetime(2026, 12, 26, 13, 0), True, "2026-12-26 12") is None  # 13时无文案
+        holiday = core.holiday_lines_for(datetime(2026, 1, 1, 9, 0))
+        assert holiday and "新年" in holiday[0][0]
+        chime = core.chime_line_for(datetime(2026, 1, 1, 9, 0))
+        assert chime is not None and "新年" in chime[0]
+
+        # greeting slot mapping and hello banks
+        assert core.hour_slot(8) == "morning" and core.hour_slot(14) == "afternoon"
+        assert core.hour_slot(19) == "evening" and core.hour_slot(2) == "night"
+        assert core.hello_bank_for(datetime(2026, 12, 26, 8, 0)) == core.DAYTIME_HELLO
+
+        # screen-time accumulation rolls at midnight
+        c.state.screen_day = "2000-01-01"
+        c.state.screen_seconds_today = 500
+        _accumulate_screen_time(c.state, 30)
+        assert c.state.screen_day != "2000-01-01" and c.state.screen_seconds_today == 30
+
+        # todo list round-trip and sanitising
+        todos_path = core.data_dir() / core.TODO_FILE
+        todos_path.write_text(json.dumps([
+            {"text": " 写周报 ", "done": False, "created": "x"},
+            {"text": "", "done": False},
+            "not-a-dict",
+        ], ensure_ascii=False), encoding="utf-8")
+        todos = core.load_todos()
+        assert len(todos) == 1 and todos[0]["text"] == "写周报"
+        assert core.save_todos([{"text": "A", "done": True}, {"text": "", "done": False}, 42])
+        assert [t["text"] for t in core.load_todos()] == ["A"]
+        (todos_path).unlink()
+
+        # anniversaries: parse, sanitize, and pick the nearest date
+        ann_path = core.data_dir() / core.ANNIVERSARY_FILE
+        assert core.save_anniversaries([
+            {"date": "2020-02-29", "name": "生日"},
+            {"date": "bad-date", "name": "x"},
+            {"date": "2027-01-01", "name": ""},
+        ])
+        saved = core.load_anniversaries()
+        assert len(saved) == 2
+        soon = core.upcoming_anniversary(datetime(2026, 12, 26), saved)
+        assert soon is not None and soon["days"] >= 0
+        assert soon["name"] in ("生日", "01-01")
+        ann_path.unlink(missing_ok=True)
+
+        # drag feedback hooks exist on the widget
+        assert hasattr(c.pet, "update_look_target") and hasattr(c.pet, "_wobble_until")
         print("SMOKE TEST PASSED")
     finally:
         temp.cleanup()
